@@ -41,17 +41,36 @@ public:
     void UpdateTaskEstimate(const FString& IssueKey, const FString& EstimateString, FOnJiraRequestComplete OnComplete);
     void UpdateTaskReestimate(const FString& IssueKey, const FString& NewEstimateString, FOnJiraRequestComplete OnComplete);
     void LogWorkToTask(const FString& IssueKey, const FString& TimeSpentString, FOnJiraRequestComplete OnComplete);
-	
 
+	void PostCommentToTask(const FString& IssueKey, const FString& CommentText, FOnJiraRequestComplete OnComplete);
+
+	// Add to public section
+	void CreateTask(const FString& Summary, const FString& Description, const FString& IssueType, const FString& Priority, const FString& ProjectKey, FOnJiraRequestComplete OnComplete);
+	void CreateTaskWithProject(const FString& Summary, const FString& Description, const FString& IssueType, const FString& Priority, const FString& ProjectKey, FOnJiraRequestComplete OnComplete);
+	void CreateTaskWithAssignment(const FString& Summary, const FString& Description, const FString& IssueType, const FString& Priority, const FString& ProjectKey, bool bAssignToMe, FOnJiraRequestComplete OnComplete);
+	
+	void GetUserProjects(FOnJiraRequestComplete OnComplete);
+	void SetCurrentProject(const FString& ProjectKey) { CurrentProjectKey = ProjectKey;}; 
+	FString SelectedProjectKey;
+	FString CurrentProjectKey;
+	
+	void GetCurrentUser(FOnJiraRequestComplete OnComplete);
+	void GetCurrentSprint(FOnJiraRequestComplete OnComplete);
+	void AddTaskToCurrentSprint(const FString& IssueKey, FOnJiraRequestComplete OnComplete);
+
+	TSharedRef<IHttpRequest> CreateAuthorizedRequest(const FString& Url, const FString& Verb = TEXT("GET"));
+
+	
 private:
     // Connection state
     bool bIsConnected;
     FString ConnectedServerUrl;
     FString ConnectedEmail;
     FString ConnectedToken;
+
     
     // Helper methods
-    TSharedRef<IHttpRequest> CreateAuthorizedRequest(const FString& Url, const FString& Verb = TEXT("GET"));
+   
     void SetupBasicAuth(TSharedRef<IHttpRequest> Request);
     FString BuildJQL(const FString& BaseQuery);
     

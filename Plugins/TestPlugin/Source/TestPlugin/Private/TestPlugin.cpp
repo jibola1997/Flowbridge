@@ -4,6 +4,7 @@
 #include "JiraApiClient.h"
 #include "TimeTrackingManager.h"
 #include "JiraTaskManager.h"
+#include "NotificationManager.h"
 
 #include "SlateBasics.h"
 #include "Widgets/Docking/SDockTab.h"
@@ -11,6 +12,7 @@
 #include "SWebBrowser.h"
 #include "ToolMenus.h"
 #include "Framework/Application/SlateApplication.h"
+#include "GenericPlatform/GenericPlatformHttp.h"
 #include "Framework/Docking/TabManager.h"
 
 static const FName TestPluginTabName("TestPlugin");
@@ -51,7 +53,14 @@ void FTestPluginModule::StartupModule()
 	CurrentState = EPluginState::Disconnected;
 	CurrentActiveTab = EActiveTab::CurrentSprint;
 	CurrentSelectedTaskKey = TEXT("");
+
+	// Initialize notification system
+	NotificationManager = MakeShareable(new FPMNotificationManager());
+	SetupNotificationCallbacks();
+    
+	UE_LOG(LogTemp, Warning, TEXT("PM notification system initialized"));
 }
+
 
 void FTestPluginModule::ShutdownModule()
 {
@@ -63,7 +72,14 @@ void FTestPluginModule::ShutdownModule()
 	FTestPluginCommands::Unregister();
 	
 	FGlobalTabmanager::Get()->UnregisterNomadTabSpawner(TestPluginTabName);
-	
+
+	// Cleanup notification system
+	if (NotificationManager.IsValid())
+	{
+		NotificationManager->StopPolling();
+		NotificationManager->ClearAllTrackedTasks();
+		NotificationManager.Reset();
+	}
 	// Reset managers
 	TaskManager.Reset();
 	TimeManager.Reset();
@@ -74,12 +90,19 @@ TSharedRef<SDockTab> FTestPluginModule::OnSpawnPluginTab(const FSpawnTabArgs& Sp
 {
 	return SNew(SDockTab)
 		.TabRole(ETabRole::NomadTab)
+		.ContentPadding(5)
+		.OnCanCloseTab(SDockTab::FCanCloseTab::CreateLambda([]() { return true; }))
 		[
-			SAssignNew(MainContentBox, SVerticalBox)
-			+ SVerticalBox::Slot()
-			.FillHeight(1.0f)
+			SNew(SBox)
+			.MinDesiredWidth(1200.0f)  // Set minimum width
+			.MinDesiredHeight(800.0f)  // Set minimum height
 			[
-				CreateLoginInterface()
+				SAssignNew(MainContentBox, SVerticalBox)
+				+ SVerticalBox::Slot()
+				.FillHeight(1.0f)
+				[
+					CreateLoginInterface()
+				]
 			]
 		];
 }
@@ -188,6 +211,72 @@ TSharedRef<SWidget> FTestPluginModule::CreateLoginInterface()
 			]
 		]
 		
+		// Project Selection
+		+ SVerticalBox::Slot()
+		.AutoHeight()
+		.Padding(10, 5)
+		[
+			SNew(SHorizontalBox)
+			+ SHorizontalBox::Slot()
+			.FillWidth(0.3f)
+			[
+				SNew(STextBlock)
+				.Text(LOCTEXT("ProjectLabel", "Project:"))
+			]
+			+ SHorizontalBox::Slot()
+			.FillWidth(0.7f)
+			[
+				SAssignNew(ProjectComboBox, SComboBox<TSharedPtr<FString>>)
+				.OptionsSource(&ProjectOptions)
+				.OnGenerateWidget_Lambda([](TSharedPtr<FString> Option) -> TSharedRef<SWidget>
+				{
+					if (Option.IsValid())
+					{
+						return SNew(STextBlock).Text(FText::FromString(*Option));
+					}
+					return SNew(STextBlock).Text(LOCTEXT("LoadingProjects", "Loading..."));
+				})
+				.Content()
+				[
+					SNew(STextBlock)
+					.Text_Lambda([this]() -> FText
+					{
+						if (ProjectComboBox.IsValid())
+						{
+							auto Selected = ProjectComboBox->GetSelectedItem();
+							if (Selected.IsValid())
+							{
+								return FText::FromString(*Selected);
+							}
+						}
+						return LOCTEXT("SelectProject", "Select Project...");
+					})
+				]
+				.IsEnabled_Lambda([this]() -> bool
+				{
+					return ProjectOptions.Num() > 0;
+				})
+			]
+		]
+		
+		// Load Projects Button
+		+ SVerticalBox::Slot()
+		.AutoHeight()
+		.Padding(10, 5)
+		[
+			SNew(SButton)
+			.Text(LOCTEXT("LoadProjectsButton", "Load Projects"))
+			.OnClicked_Lambda([this]() -> FReply {
+				return OnLoadProjectsClicked();
+			})
+			.IsEnabled_Lambda([this]() -> bool
+			{
+				return !ServerUrlTextBox->GetText().IsEmpty() && 
+					   !EmailTextBox->GetText().IsEmpty() && 
+					   !TokenTextBox->GetText().IsEmpty();
+			})
+		]
+		
 		// Connect Button
 		+ SVerticalBox::Slot()
 		.AutoHeight()
@@ -197,6 +286,10 @@ TSharedRef<SWidget> FTestPluginModule::CreateLoginInterface()
 			.Text(LOCTEXT("ConnectButton", "Connect"))
 			.OnClicked_Lambda([this]() -> FReply {
 				return OnConnectClicked();
+			})
+			.IsEnabled_Lambda([this]() -> bool
+			{
+				return ProjectComboBox.IsValid() && ProjectComboBox->GetSelectedItem().IsValid();
 			})
 		]
 		
@@ -216,6 +309,110 @@ TSharedRef<SWidget> FTestPluginModule::CreateLoginInterface()
 			SNew(SSpacer)
 		];
 }
+
+FReply FTestPluginModule::OnLoadProjectsClicked()
+{
+FString ServerUrl = ServerUrlTextBox->GetText().ToString();
+	FString Email = EmailTextBox->GetText().ToString();
+	FString Token = TokenTextBox->GetText().ToString();
+	
+	if (ServerUrl.IsEmpty() || Email.IsEmpty() || Token.IsEmpty())
+	{
+		StatusTextBlock->SetText(LOCTEXT("StatusError", "Status: Please fill in all fields"));
+		return FReply::Handled();
+	}
+	
+	StatusTextBlock->SetText(LOCTEXT("StatusLoadingProjects", "Status: Loading projects..."));
+	
+	// Create temporary API client to load projects
+	if (!ApiClient.IsValid())
+	{
+		ApiClient = MakeShared<FJiraApiClient>();
+	}
+	
+	// Connect and load projects
+	bool bConnected = ApiClient->Connect(ServerUrl, Email, Token);
+	if (bConnected)
+	{
+		ApiClient->GetUserProjects(FOnJiraRequestComplete::CreateLambda([this](bool bSuccess, const FString& Response)
+		{
+			UE_LOG(LogTemp, Warning, TEXT("GetUserProjects - Success: %s"), bSuccess ? TEXT("TRUE") : TEXT("FALSE"));
+			UE_LOG(LogTemp, Warning, TEXT("GetUserProjects - Response: %s"), *Response);
+			
+			if (bSuccess)
+			{
+				// Clear existing options
+				ProjectOptions.Empty();
+				ProjectKeys.Empty();
+				
+				// Parse projects
+				TSharedPtr<FJsonObject> JsonObject;
+				TSharedRef<TJsonReader<>> Reader = TJsonReaderFactory<>::Create(Response);
+				
+				if (FJsonSerializer::Deserialize(Reader, JsonObject) && JsonObject.IsValid())
+				{
+					UE_LOG(LogTemp, Warning, TEXT("JSON parsed successfully"));
+					
+					// Log all fields in the response
+					for (auto& Field : JsonObject->Values)
+					{
+						UE_LOG(LogTemp, Warning, TEXT("Response field: %s"), *Field.Key);
+					}
+					
+					const TArray<TSharedPtr<FJsonValue>>* ProjectsArray;
+					if (JsonObject->TryGetArrayField(TEXT("values"), ProjectsArray))
+					{
+						UE_LOG(LogTemp, Warning, TEXT("Found 'values' array with %d projects"), ProjectsArray->Num());
+						
+						for (const auto& ProjectValue : *ProjectsArray)
+						{
+							auto ProjectObj = ProjectValue->AsObject();
+							FString ProjectKey = ProjectObj->GetStringField("key");
+							FString ProjectName = ProjectObj->GetStringField("name");
+							
+							UE_LOG(LogTemp, Warning, TEXT("Project: %s (%s)"), *ProjectName, *ProjectKey);
+							
+							ProjectOptions.Add(MakeShared<FString>(ProjectKey));
+						}
+						
+						// Refresh the combo box
+						if (ProjectComboBox.IsValid())
+						{
+							ProjectComboBox->RefreshOptions();
+							if (ProjectOptions.Num() > 0)
+							{
+								ProjectComboBox->SetSelectedItem(ProjectOptions[0]);
+							}
+						}
+						
+						StatusTextBlock->SetText(FText::FromString(FString::Printf(TEXT("Status: Found %d projects"), ProjectOptions.Num())));
+					}
+					else
+					{
+						UE_LOG(LogTemp, Warning, TEXT("No 'values' field found in response"));
+						StatusTextBlock->SetText(LOCTEXT("StatusNoProjects", "Status: No projects found"));
+					}
+				}
+				else
+				{
+					UE_LOG(LogTemp, Error, TEXT("Failed to parse JSON response"));
+					StatusTextBlock->SetText(LOCTEXT("StatusParseError", "Status: Failed to parse response"));
+				}
+			}
+			else
+			{
+				StatusTextBlock->SetText(FText::FromString(FString::Printf(TEXT("Status: Failed - %s"), *Response)));
+			}
+		}));
+	}
+	else
+	{
+		StatusTextBlock->SetText(LOCTEXT("StatusConnectionError", "Status: Failed to connect"));
+	}
+	
+	return FReply::Handled();
+}
+
 
 TSharedRef<SWidget> FTestPluginModule::CreateConnectedInterface()
 {
@@ -316,7 +513,93 @@ TSharedRef<SWidget> FTestPluginModule::CreateHeaderWithProgressBar()
 				})
 			]
 		]
-		
+
+	+ SHorizontalBox::Slot()
+	.AutoWidth()
+	.VAlign(VAlign_Center)
+	.Padding(5, 0)
+	[
+	    SNew(SComboButton)
+	    .ButtonContent()
+	    [
+	        SNew(STextBlock)
+	        .Text(LOCTEXT("NotificationsButton", "📱"))
+	        .ToolTipText(LOCTEXT("NotificationsTooltip", "Notification Settings"))
+	    ]
+	    .MenuContent()
+	    [
+	        SNew(SVerticalBox)
+	        + SVerticalBox::Slot()
+	        .AutoHeight()
+	        .Padding(10, 5)
+	        [
+	            SNew(SCheckBox)
+	            .IsChecked_Lambda([this]() -> ECheckBoxState {
+	                return (NotificationManager.IsValid() && NotificationManager->AreNotificationsEnabled()) ? 
+	                    ECheckBoxState::Checked : ECheckBoxState::Unchecked;
+	            })
+	            .OnCheckStateChanged_Lambda([this](ECheckBoxState NewState) {
+	                if (NotificationManager.IsValid())
+	                {
+	                    NotificationManager->SetNotificationsEnabled(NewState == ECheckBoxState::Checked);
+	                }
+	            })
+	            .Content()
+	            [
+	                SNew(STextBlock)
+	                .Text(LOCTEXT("EnableNotificationsLabel", "Enable Notifications"))
+	            ]
+	        ]
+	        + SVerticalBox::Slot()
+	        .AutoHeight()
+	        .Padding(10, 5)
+	        [
+	            SNew(SCheckBox)
+	            .IsChecked_Lambda([this]() -> ECheckBoxState {
+	                return (NotificationManager.IsValid() && NotificationManager->IsNotificationTypeEnabled(EPMNotificationType::TaskAssigned)) ? 
+	                    ECheckBoxState::Checked : ECheckBoxState::Unchecked;
+	            })
+	            .OnCheckStateChanged_Lambda([this](ECheckBoxState NewState) {
+	                if (NotificationManager.IsValid())
+	                {
+	                    NotificationManager->SetNotificationTypeEnabled(EPMNotificationType::TaskAssigned, NewState == ECheckBoxState::Checked);
+	                }
+	            })
+	            .IsEnabled_Lambda([this]() -> bool {
+	                return NotificationManager.IsValid() && NotificationManager->AreNotificationsEnabled();
+	            })
+	            .Content()
+	            [
+	                SNew(STextBlock)
+	                .Text(LOCTEXT("TaskAssignedLabel", "Task Assignments"))
+	            ]
+	        ]
+	        + SVerticalBox::Slot()
+	        .AutoHeight()
+	        .Padding(10, 5)
+	        [
+	            SNew(SCheckBox)
+	            .IsChecked_Lambda([this]() -> ECheckBoxState {
+	                return (NotificationManager.IsValid() && NotificationManager->IsNotificationTypeEnabled(EPMNotificationType::CommentAdded)) ? 
+	                    ECheckBoxState::Checked : ECheckBoxState::Unchecked;
+	            })
+	            .OnCheckStateChanged_Lambda([this](ECheckBoxState NewState) {
+	                if (NotificationManager.IsValid())
+	                {
+	                    NotificationManager->SetNotificationTypeEnabled(EPMNotificationType::CommentAdded, NewState == ECheckBoxState::Checked);
+	                }
+	            })
+	            .IsEnabled_Lambda([this]() -> bool {
+	                return NotificationManager.IsValid() && NotificationManager->AreNotificationsEnabled();
+	            })
+	            .Content()
+	            [
+	                SNew(STextBlock)
+	                .Text(LOCTEXT("CommentAddedLabel", "New Comments"))
+	            ]
+	        ]
+	    ]
+	]
 		// Disconnect button
 		+ SHorizontalBox::Slot()
 		.AutoWidth()
@@ -332,7 +615,8 @@ TSharedRef<SWidget> FTestPluginModule::CreateHeaderWithProgressBar()
 					return FReply::Handled();
 				})
 			]
-		];
+			];
+	
 }
 
 TSharedRef<SWidget> FTestPluginModule::CreateTabButtons()
@@ -367,6 +651,24 @@ TSharedRef<SWidget> FTestPluginModule::CreateTabButtons()
 			SNew(SSpacer)
 		]
 		
+		// Create Task button - always available
+		+ SVerticalBox::Slot()
+		.AutoHeight()
+		.Padding(0, 2, 0, 10)  // Extra bottom padding to separate from Completed
+		[
+			SNew(SButton)
+			.Text(LOCTEXT("CreateTaskButton", "Create Task"))
+			.ButtonStyle(&FAppStyle::Get().GetWidgetStyle<FButtonStyle>("Button"))
+			.OnClicked_Lambda([this]() -> FReply {
+				ShowCreateTaskDialog();
+				return FReply::Handled();
+			})
+			.IsEnabled_Lambda([this]() -> bool {
+				return ApiClient.IsValid() && ApiClient->IsConnected();
+			})
+			.ToolTipText(LOCTEXT("CreateTaskTooltip", "Create a new Jira task"))
+		]
+		
 		+ SVerticalBox::Slot()
 		.AutoHeight()
 		.Padding(0, 2)
@@ -391,14 +693,20 @@ TSharedRef<SWidget> FTestPluginModule::CreateTaskDisplayArea()
 		   .BorderImage(FAppStyle::GetBrush("ToolPanel.GroupBorder"))
 		   .Padding(10)
 		   [
-			   SAssignNew(CurrentTasksBox, SVerticalBox)
-			   + SVerticalBox::Slot()
-			   .AutoHeight()
-			   .Padding(10)
-			   [
-				   SNew(STextBlock)
-				   .Text(LOCTEXT("LoadingTasks", "Loading tasks..."))
-			   ]
+		   SNew(SScrollBox)
+			.Orientation(Orient_Vertical)
+			.ScrollBarAlwaysVisible(true)
+			+ SScrollBox::Slot()
+			[
+				SAssignNew(CurrentTasksBox, SVerticalBox)
+				+ SVerticalBox::Slot()
+				.AutoHeight()
+				.Padding(10)
+				[
+					SNew(STextBlock)
+					.Text(LOCTEXT("LoadingTasks", "Loading tasks..."))
+				]
+			]
 		   ]
 	   ]
         
@@ -419,26 +727,48 @@ TSharedRef<SWidget> FTestPluginModule::CreateTaskDetailPanel()
 		[
 			SNew(SVerticalBox)
             
-			// Header
+			// Header with Add Comment button
 			+ SVerticalBox::Slot()
 			.AutoHeight()
 			.Padding(0, 0, 0, 10)
 			[
-				SNew(STextBlock)
-				.Text(LOCTEXT("TaskDetailsHeader", "Task Details"))
-				.Font(FCoreStyle::GetDefaultFontStyle("Bold", 12))
+				SNew(SHorizontalBox)
+				+ SHorizontalBox::Slot()
+				.FillWidth(1.0f)
+				[
+					SNew(STextBlock)
+					.Text(LOCTEXT("TaskDetailsHeader", "Task Details"))
+					.Font(FCoreStyle::GetDefaultFontStyle("Bold", 12))
+				]
+				+ SHorizontalBox::Slot()
+				.AutoWidth()
+				[
+					SNew(SButton)
+					.Text(LOCTEXT("AddCommentButton", "Add Comment"))
+					.ButtonStyle(&FAppStyle::Get().GetWidgetStyle<FButtonStyle>("Button"))
+					.OnClicked_Lambda([this]() -> FReply {
+						if (!CurrentSelectedTaskKey.IsEmpty())
+						{
+							ShowAddCommentDialog(CurrentSelectedTaskKey);
+						}
+						return FReply::Handled();
+					})
+					.IsEnabled_Lambda([this]() -> bool {
+						return !CurrentSelectedTaskKey.IsEmpty() && ApiClient.IsValid() && ApiClient->IsConnected();
+					})
+				]
 			]
             
-			// Browser widget with different initialization
+			// Browser widget (same as before)
 			+ SVerticalBox::Slot()
 			.FillHeight(1.0f)
 			[
 				SAssignNew(DescriptionBrowser, SWebBrowser)
-				.InitialURL(TEXT(""))  // Start with empty URL
+				.InitialURL(TEXT(""))
 				.ShowControls(false)
 				.ShowAddressBar(false)
 				.ShowErrorMessage(true)
-				.SupportsTransparency(false)  // Try without transparency
+				.SupportsTransparency(false)
 				.OnLoadCompleted_Lambda([this]() {
 					UE_LOG(LogTemp, Warning, TEXT("Browser load completed!"));
 				})
@@ -450,6 +780,416 @@ TSharedRef<SWidget> FTestPluginModule::CreateTaskDetailPanel()
 				})
 			]
 		];
+}
+
+void FTestPluginModule::ShowCreateTaskDialog()
+{
+	// Create task creation dialog
+	TSharedPtr<SWindow> CreateTaskWindow = SNew(SWindow)
+		.Title(LOCTEXT("CreateTaskTitle", "Create New Task"))
+		.SizingRule(ESizingRule::UserSized)
+		.ClientSize(FVector2D(500, 450))
+		.SupportsMaximize(false)
+		.SupportsMinimize(false);
+
+	TSharedPtr<SEditableTextBox> SummaryTextBox;
+	TSharedPtr<SMultiLineEditableTextBox> DescriptionTextBox;
+	TSharedPtr<SCheckBox> AddToSprintCheckBox;
+	TSharedPtr<SCheckBox> AssignToMeCheckBox;
+	
+	TSharedRef<SWidget> CreateTaskContent = SNew(SVerticalBox)
+		// Summary (required)
+		+ SVerticalBox::Slot()
+		.AutoHeight()
+		.Padding(20, 20, 20, 10)
+		[
+			SNew(SVerticalBox)
+			+ SVerticalBox::Slot()
+			.AutoHeight()
+			[
+				SNew(STextBlock)
+				.Text(LOCTEXT("SummaryLabel", "Summary *"))
+				.Font(FCoreStyle::GetDefaultFontStyle("Bold", 10))
+			]
+			+ SVerticalBox::Slot()
+			.AutoHeight()
+			.Padding(0, 5, 0, 0)
+			[
+				SAssignNew(SummaryTextBox, SEditableTextBox)
+				.HintText(LOCTEXT("SummaryHint", "Enter task summary..."))
+			]
+		]
+		
+		// Issue Type - simplified to text for now
+		+ SVerticalBox::Slot()
+		.AutoHeight()
+		.Padding(20, 0, 20, 10)
+		[
+			SNew(STextBlock)
+			.Text(LOCTEXT("IssueTypeLabel", "Issue Type: Task"))
+			.Font(FCoreStyle::GetDefaultFontStyle("Bold", 10))
+		]
+		
+		// Description
+		+ SVerticalBox::Slot()
+		.FillHeight(1.0f)
+		.Padding(20, 0, 20, 10)
+		[
+			SNew(SVerticalBox)
+			+ SVerticalBox::Slot()
+			.AutoHeight()
+			[
+				SNew(STextBlock)
+				.Text(LOCTEXT("DescriptionLabel", "Description"))
+				.Font(FCoreStyle::GetDefaultFontStyle("Bold", 10))
+			]
+			+ SVerticalBox::Slot()
+			.FillHeight(1.0f)
+			.Padding(0, 5, 0, 0)
+			[
+				SAssignNew(DescriptionTextBox, SMultiLineEditableTextBox)
+				.HintText(LOCTEXT("DescriptionHint", "Enter task description..."))
+				.AutoWrapText(true)
+			]
+		]
+		
+		// Assign to me checkbox
+		+ SVerticalBox::Slot()
+		.AutoHeight()
+		.Padding(20, 0, 20, 5)
+		[
+			SAssignNew(AssignToMeCheckBox, SCheckBox)
+			.IsChecked(true) // Default to checked
+			.Content()
+			[
+				SNew(STextBlock)
+				.Text(LOCTEXT("AssignToMeLabel", "Assign to me"))
+			]
+		]
+		
+		// Add to Sprint checkbox
+		+ SVerticalBox::Slot()
+		.AutoHeight()
+		.Padding(20, 0, 20, 10)
+		[
+			SAssignNew(AddToSprintCheckBox, SCheckBox)
+			.Content()
+			[
+				SNew(STextBlock)
+				.Text(LOCTEXT("AddToSprintLabel", "Add to current sprint"))
+			]
+		]
+		
+		// Buttons
+		+ SVerticalBox::Slot()
+		.AutoHeight()
+		.Padding(20, 10, 20, 20)
+		[
+			SNew(SHorizontalBox)
+			+ SHorizontalBox::Slot()
+			.FillWidth(1.0f)
+			[
+				SNew(SSpacer)
+			]
+			+ SHorizontalBox::Slot()
+			.AutoWidth()
+			.Padding(0, 0, 10, 0)
+			[
+				SNew(SButton)
+				.Text(LOCTEXT("CancelCreateTask", "Cancel"))
+				.OnClicked_Lambda([CreateTaskWindow]() -> FReply {
+					if (CreateTaskWindow.IsValid())
+					{
+						CreateTaskWindow->RequestDestroyWindow();
+					}
+					return FReply::Handled();
+				})
+			]
+			+ SHorizontalBox::Slot()
+			.AutoWidth()
+			[
+				SNew(SButton)
+				.Text(LOCTEXT("CreateTaskConfirm", "Create Task"))
+				.OnClicked_Lambda([this, SummaryTextBox, DescriptionTextBox, AssignToMeCheckBox, AddToSprintCheckBox, CreateTaskWindow]() -> FReply {
+					if (SummaryTextBox.IsValid())
+					{
+						FString Summary = SummaryTextBox->GetText().ToString().TrimStartAndEnd();
+						if (!Summary.IsEmpty())
+						{
+							FString Description = DescriptionTextBox.IsValid() ? DescriptionTextBox->GetText().ToString() : TEXT("");
+							bool bAssignToMe = AssignToMeCheckBox.IsValid() ? AssignToMeCheckBox->IsChecked() : false;
+							bool bAddToSprint = AddToSprintCheckBox.IsValid() ? AddToSprintCheckBox->IsChecked() : false;
+							
+							CreateNewTask(Summary, Description, TEXT("Task"), TEXT("Medium"), bAssignToMe, bAddToSprint);
+							
+							if (CreateTaskWindow.IsValid())
+							{
+								CreateTaskWindow->RequestDestroyWindow();
+							}
+						}
+					}
+					return FReply::Handled();
+				})
+			]
+		];
+
+	CreateTaskWindow->SetContent(CreateTaskContent);
+	
+	TSharedPtr<SWindow> ParentWindow = FGlobalTabmanager::Get()->GetRootWindow();
+	if (ParentWindow.IsValid())
+	{
+		FSlateApplication::Get().AddModalWindow(CreateTaskWindow.ToSharedRef(), ParentWindow.ToSharedRef());
+	}
+	else
+	{
+		FSlateApplication::Get().AddWindow(CreateTaskWindow.ToSharedRef());
+	}
+}
+
+void FTestPluginModule::CreateNewTask(const FString& Summary, const FString& Description, const FString& IssueType, const FString& Priority, bool bAssignToMe, bool bAddToSprint)
+{
+	if (!ApiClient.IsValid() || !ApiClient->IsConnected())
+    {
+        UE_LOG(LogTemp, Error, TEXT("Cannot create task - not connected to Jira"));
+        return;
+    }
+    
+    UE_LOG(LogTemp, Warning, TEXT("Creating new task: %s (Type: %s, Project: %s, AssignToMe: %s, AddToSprint: %s)"), 
+        *Summary, *IssueType, *SelectedProjectKey, bAssignToMe ? TEXT("YES") : TEXT("NO"), bAddToSprint ? TEXT("YES") : TEXT("NO"));
+    
+    // Call the API to create the task
+    ApiClient->CreateTaskWithAssignment(Summary, Description, IssueType, Priority, SelectedProjectKey, bAssignToMe, 
+        FOnJiraRequestComplete::CreateLambda([this, bAddToSprint, Summary](bool bSuccess, const FString& Response)
+    {
+        UE_LOG(LogTemp, Warning, TEXT("CreateTask callback - Success: %s"), bSuccess ? TEXT("TRUE") : TEXT("FALSE"));
+        UE_LOG(LogTemp, Warning, TEXT("CreateTask response: %s"), *Response);
+        
+        if (bSuccess)
+        {
+            UE_LOG(LogTemp, Warning, TEXT("Task created successfully: %s"), *Response);
+            
+            // Parse the response to get the new task key
+            TSharedPtr<FJsonObject> JsonObject;
+            TSharedRef<TJsonReader<>> Reader = TJsonReaderFactory<>::Create(Response);
+            
+            if (FJsonSerializer::Deserialize(Reader, JsonObject) && JsonObject.IsValid())
+            {
+                FString NewTaskKey = JsonObject->GetStringField("key");
+                UE_LOG(LogTemp, Warning, TEXT("New task key: %s"), *NewTaskKey);
+                
+                // If user wants to add to sprint, do that now
+                if (bAddToSprint && !NewTaskKey.IsEmpty())
+                {
+                    UE_LOG(LogTemp, Warning, TEXT("Adding task %s to current sprint"), *NewTaskKey);
+                    ApiClient->AddTaskToCurrentSprint(NewTaskKey, FOnJiraRequestComplete::CreateLambda([this, NewTaskKey](bool bSprintSuccess, const FString& SprintResponse)
+                    {
+                        if (bSprintSuccess)
+                        {
+                            UE_LOG(LogTemp, Warning, TEXT("Successfully added %s to current sprint"), *NewTaskKey);
+                            SwitchToTab(EActiveTab::CurrentSprint);
+                        }
+                        else
+                        {
+                            UE_LOG(LogTemp, Warning, TEXT("Failed to add %s to sprint: %s"), *NewTaskKey, *SprintResponse);
+                            // Still refresh, but go to backlog since it's not in sprint
+                            SwitchToTab(EActiveTab::Backlog);
+                        }
+                    }));
+                }
+                else
+                {
+                    // No sprint assignment requested, refresh backlog
+                    SwitchToTab(EActiveTab::Backlog);
+                }
+            }
+        }
+        else
+        {
+            UE_LOG(LogTemp, Error, TEXT("Failed to create task '%s': %s"), *Summary, *Response);
+            
+            // Show error message to user
+            TSharedPtr<SWindow> ErrorWindow = SNew(SWindow)
+                .Title(LOCTEXT("CreateTaskErrorTitle", "Task Creation Failed"))
+                .SizingRule(ESizingRule::UserSized)
+                .ClientSize(FVector2D(400, 200))
+                .SupportsMaximize(false)
+                .SupportsMinimize(false);
+
+            TSharedRef<SWidget> ErrorContent = SNew(SVerticalBox)
+                + SVerticalBox::Slot()
+                .AutoHeight()
+                .Padding(20, 20, 20, 10)
+                [
+                    SNew(STextBlock)
+                    .Text(LOCTEXT("CreateTaskErrorHeader", "Failed to create task"))
+                    .Font(FCoreStyle::GetDefaultFontStyle("Bold", 14))
+                ]
+                + SVerticalBox::Slot()
+                .FillHeight(1.0f)
+                .Padding(20, 0, 20, 20)
+                [
+                    SNew(SScrollBox)
+                    + SScrollBox::Slot()
+                    [
+                        SNew(STextBlock)
+                        .Text(FText::FromString(Response))
+                        .AutoWrapText(true)
+                    ]
+                ]
+                + SVerticalBox::Slot()
+                .AutoHeight()
+                .Padding(20, 0, 20, 20)
+                [
+                    SNew(SHorizontalBox)
+                    + SHorizontalBox::Slot()
+                    .FillWidth(1.0f)
+                    [
+                        SNew(SSpacer)
+                    ]
+                    + SHorizontalBox::Slot()
+                    .AutoWidth()
+                    [
+                        SNew(SButton)
+                        .Text(LOCTEXT("CloseButton", "Close"))
+                        .OnClicked_Lambda([ErrorWindow]() -> FReply {
+                            if (ErrorWindow.IsValid())
+                            {
+                                ErrorWindow->RequestDestroyWindow();
+                            }
+                            return FReply::Handled();
+                        })
+                    ]
+                ];
+
+            ErrorWindow->SetContent(ErrorContent);
+            
+            TSharedPtr<SWindow> ParentWindow = FGlobalTabmanager::Get()->GetRootWindow();
+            if (ParentWindow.IsValid())
+            {
+                FSlateApplication::Get().AddModalWindow(ErrorWindow.ToSharedRef(), ParentWindow.ToSharedRef());
+            }
+            else
+            {
+                FSlateApplication::Get().AddWindow(ErrorWindow.ToSharedRef());
+            }
+        }
+    }));
+}
+
+//add comment
+void FTestPluginModule::ShowAddCommentDialog(const FString& TaskKey)
+{
+	// Create comment input dialog
+	TSharedPtr<SWindow> CommentWindow = SNew(SWindow)
+		.Title(FText::FromString(FString::Printf(TEXT("Add Comment to %s"), *TaskKey)))
+		.SizingRule(ESizingRule::UserSized)
+		.ClientSize(FVector2D(500, 300))
+		.SupportsMaximize(false)
+		.SupportsMinimize(false);
+
+	TSharedPtr<SMultiLineEditableTextBox> CommentTextBox;
+	
+	TSharedRef<SWidget> CommentContent = SNew(SVerticalBox)
+		+ SVerticalBox::Slot()
+		.AutoHeight()
+		.Padding(20, 20, 20, 10)
+		[
+			SNew(STextBlock)
+			.Text(FText::FromString(FString::Printf(TEXT("Add comment to: %s"), *TaskKey)))
+			.Font(FCoreStyle::GetDefaultFontStyle("Bold", 12))
+		]
+		+ SVerticalBox::Slot()
+		.FillHeight(1.0f)
+		.Padding(20, 0, 20, 10)
+		[
+			SAssignNew(CommentTextBox, SMultiLineEditableTextBox)
+			.HintText(LOCTEXT("CommentHint", "Enter your comment here..."))
+			.AutoWrapText(true)
+		]
+		+ SVerticalBox::Slot()
+		.AutoHeight()
+		.Padding(20, 0, 20, 20)
+		[
+			SNew(SHorizontalBox)
+			+ SHorizontalBox::Slot()
+			.FillWidth(1.0f)
+			[
+				SNew(SSpacer)
+			]
+			+ SHorizontalBox::Slot()
+			.AutoWidth()
+			.Padding(0, 0, 10, 0)
+			[
+				SNew(SButton)
+				.Text(LOCTEXT("CancelComment", "Cancel"))
+				.OnClicked_Lambda([CommentWindow]() -> FReply {
+					if (CommentWindow.IsValid())
+					{
+						CommentWindow->RequestDestroyWindow();
+					}
+					return FReply::Handled();
+				})
+			]
+			+ SHorizontalBox::Slot()
+			.AutoWidth()
+			[
+				SNew(SButton)
+				.Text(LOCTEXT("PostComment", "Post Comment"))
+				.OnClicked_Lambda([this, TaskKey, CommentTextBox, CommentWindow]() -> FReply {
+					if (CommentTextBox.IsValid() && ApiClient.IsValid())
+					{
+						FString CommentText = CommentTextBox->GetText().ToString().TrimStartAndEnd();
+						if (!CommentText.IsEmpty())
+						{
+							PostCommentToTask(TaskKey, CommentText);
+							if (CommentWindow.IsValid())
+							{
+								CommentWindow->RequestDestroyWindow();
+							}
+						}
+					}
+					return FReply::Handled();
+				})
+			]
+		];
+
+	CommentWindow->SetContent(CommentContent);
+	
+	TSharedPtr<SWindow> ParentWindow = FGlobalTabmanager::Get()->GetRootWindow();
+	if (ParentWindow.IsValid())
+	{
+		FSlateApplication::Get().AddModalWindow(CommentWindow.ToSharedRef(), ParentWindow.ToSharedRef());
+	}
+	else
+	{
+		FSlateApplication::Get().AddWindow(CommentWindow.ToSharedRef());
+	}
+}
+
+void FTestPluginModule::PostCommentToTask(const FString& TaskKey, const FString& CommentText)
+{
+	if (!ApiClient.IsValid() || !ApiClient->IsConnected())
+	{
+		UE_LOG(LogTemp, Error, TEXT("Cannot post comment - not connected to Jira"));
+		return;
+	}
+	
+	UE_LOG(LogTemp, Warning, TEXT("Posting comment to %s: %s"), *TaskKey, *CommentText);
+	
+	// We'll implement this API call next
+	ApiClient->PostCommentToTask(TaskKey, CommentText, FOnJiraRequestComplete::CreateLambda([this, TaskKey](bool bSuccess, const FString& Response)
+	{
+		if (bSuccess)
+		{
+			UE_LOG(LogTemp, Warning, TEXT("Comment posted successfully to %s"), *TaskKey);
+			// Refresh comments to show the new one
+			LoadTaskDescription(TaskKey);
+		}
+		else
+		{
+			UE_LOG(LogTemp, Error, TEXT("Failed to post comment to %s: %s"), *TaskKey, *Response);
+		}
+	}));
 }
 
 // State Management
@@ -490,33 +1230,66 @@ void FTestPluginModule::TransitionToDisconnected()
 			CreateLoginInterface()
 		];
 	}
+
+	// Clear notification tracking
+	if (NotificationManager.IsValid())
+	{
+		NotificationManager->StopPolling();           // Stop the timer immediately
+		NotificationManager->ClearAllTrackedTasks();  // Clear all tracked tasks
+		UE_LOG(LogTemp, Warning, TEXT("Stopped all notifications due to disconnect"));
+	}
+    
+	// Then disconnect API client
+	if (ApiClient.IsValid())
+	{
+		ApiClient->Disconnect();
+	}
+	
 }
 
 // Connection Handling
-
 FReply FTestPluginModule::OnConnectClicked()
 {
-	if (!ApiClient.IsValid())
+	if (!ApiClient.IsValid() || !ProjectComboBox.IsValid())
 	{
 		return FReply::Handled();
 	}
-	
-	FString ServerUrl = ServerUrlTextBox->GetText().ToString();
-	FString Email = EmailTextBox->GetText().ToString();
-	FString Token = TokenTextBox->GetText().ToString();
-	
-	if (ServerUrl.IsEmpty() || Email.IsEmpty() || Token.IsEmpty())
+    
+	auto SelectedItem = ProjectComboBox->GetSelectedItem();
+	if (!SelectedItem.IsValid())
 	{
-		StatusTextBlock->SetText(LOCTEXT("StatusError", "Status: Please fill in all fields"));
+		StatusTextBlock->SetText(LOCTEXT("StatusError", "Status: Please select a project"));
 		return FReply::Handled();
 	}
-	
-	StatusTextBlock->SetText(LOCTEXT("StatusTesting", "Status: Testing connection..."));
-	
-	// Try to connect
-	bool bConnected = ApiClient->Connect(ServerUrl, Email, Token);
-	OnConnectionResult(bConnected, bConnected ? TEXT("Connected") : TEXT("Failed"));
-	
+    
+	// The selected item IS the project key
+	SelectedProjectKey = *SelectedItem;
+	UE_LOG(LogTemp, Warning, TEXT("Selected project: %s"), *SelectedProjectKey);
+
+	// Set the project in the API client
+	if (ApiClient.IsValid())
+	{
+		ApiClient->SetCurrentProject(SelectedProjectKey);
+		// Also store it as CurrentProjectKey for consistency with existing JQL queries
+		ApiClient->CurrentProjectKey = SelectedProjectKey;
+	}
+    
+	StatusTextBlock->SetText(LOCTEXT("StatusConnecting", "Status: Connecting..."));
+    
+	// Test connection by getting current user info
+	ApiClient->GetCurrentUser(FOnJiraRequestComplete::CreateLambda([this](bool bSuccess, const FString& Response)
+	{
+		if (bSuccess)
+		{
+			UE_LOG(LogTemp, Warning, TEXT("User info: %s"), *Response);
+			TransitionToConnected();
+		}
+		else
+		{
+			StatusTextBlock->SetText(FText::FromString(FString::Printf(TEXT("Status: Connection test failed - %s"), *Response)));
+		}
+	}));
+    
 	return FReply::Handled();
 }
 
@@ -1619,6 +2392,23 @@ void FTestPluginModule::ShowTasksInUI(const TArray<TSharedPtr<FJsonObject>>& Tas
 				}
 			}
 		}
+		// Add tasks to notification tracking
+		if (NotificationManager.IsValid())
+		{
+			for (const TSharedPtr<FJsonObject>& TaskObject : Tasks)
+			{
+				if (TaskObject.IsValid())
+				{
+					FString TaskKey = TaskObject->GetStringField("key");
+					if (!TaskKey.IsEmpty())
+					{
+						NotificationManager->AddTrackedTask(TaskKey);
+					}
+				}
+			}
+        
+			UE_LOG(LogTemp, Warning, TEXT("Added %d tasks to PM notification tracking"), Tasks.Num());
+		}
 	}
 }
 
@@ -1636,6 +2426,172 @@ TSharedRef<SWidget> FTestPluginModule::CreateClickableTaskWidget(const FJiraTask
 		];
 }
 
+void FTestPluginModule::SetupNotificationCallbacks()
+{
+   if (!NotificationManager.IsValid())
+{
+    return;
+}
+
+// Replace both separate callbacks with one combined callback
+NotificationManager->SetTaskAndCommentCheckCallback([this](const FString& TaskId, TFunction<void(bool, const FString&, const FString&, const TArray<FString>&, const FString&, const FString&)> ResultCallback)
+{
+    // Check connection state first
+    if (!ApiClient.IsValid() || !ApiClient->IsConnected() || CurrentState != EPluginState::Connected)
+    {
+        UE_LOG(LogTemp, Warning, TEXT("Combined notification callback called but not connected - blocking request"));
+        ResultCallback(false, TEXT(""), TEXT(""), TArray<FString>(), TEXT(""), TEXT(""));
+        return;
+    }
+    
+    // Single API call to get both task details and comments
+    ApiClient->GetTaskComments(TaskId, FOnJiraRequestComplete::CreateLambda([this, TaskId, ResultCallback](bool bSuccess, const FString& Response)
+    {
+        if (!bSuccess)
+        {
+            ResultCallback(false, TEXT(""), TEXT(""), TArray<FString>(), TEXT(""), TEXT(""));
+            return;
+        }
+        
+        // Parse comment IDs and get the latest comment info (your existing logic)
+        TArray<FString> CommentIds;
+        FString LatestAuthor = TEXT("Someone");
+        FString LatestCommentText = TEXT("New comment");
+        
+        TSharedPtr<FJsonObject> JsonObject;
+        TSharedRef<TJsonReader<>> Reader = TJsonReaderFactory<>::Create(Response);
+        
+        if (FJsonSerializer::Deserialize(Reader, JsonObject) && JsonObject.IsValid())
+        {
+            const TArray<TSharedPtr<FJsonValue>>* CommentsArray;
+            if (JsonObject->TryGetArrayField(TEXT("comments"), CommentsArray))
+            {
+                for (const TSharedPtr<FJsonValue>& CommentValue : *CommentsArray)
+                {
+                    if (CommentValue.IsValid() && CommentValue->Type == EJson::Object)
+                    {
+                        auto CommentObject = CommentValue->AsObject();
+                        FString CommentId = CommentObject->GetStringField("id");
+                        if (!CommentId.IsEmpty())
+                        {
+                            CommentIds.Add(CommentId);
+                            
+                            // If this is the last comment, extract author and text
+                            if (CommentIds.Num() == CommentsArray->Num())
+                            {
+                                // Get author
+                                const TSharedPtr<FJsonObject>* AuthorObject;
+                                if (CommentObject->TryGetObjectField("author", AuthorObject) && AuthorObject->IsValid())
+                                {
+                                    LatestAuthor = (*AuthorObject)->GetStringField("displayName");
+                                }
+                                
+                                // Get comment text from ADF format (your existing logic)
+                                if (CommentObject->HasField("body"))
+                                {
+                                    auto BodyField = CommentObject->TryGetField("body");
+                                    if (BodyField.IsValid() && BodyField->Type == EJson::Object)
+                                    {
+                                        auto BodyObj = BodyField->AsObject();
+                                        
+                                        const TArray<TSharedPtr<FJsonValue>>* ContentArray;
+                                        if (BodyObj->TryGetArrayField(TEXT("content"), ContentArray))
+                                        {
+                                            FString ExtractedText;
+                                            for (const auto& ContentItem : *ContentArray)
+                                            {
+                                                if (ContentItem.IsValid() && ContentItem->Type == EJson::Object)
+                                                {
+                                                    auto ContentObj = ContentItem->AsObject();
+                                                    FString Type = ContentObj->GetStringField("type");
+                                                    
+                                                    if (Type == TEXT("paragraph"))
+                                                    {
+                                                        const TArray<TSharedPtr<FJsonValue>>* ParaContentArray;
+                                                        if (ContentObj->TryGetArrayField(TEXT("content"), ParaContentArray))
+                                                        {
+                                                            for (const auto& TextItem : *ParaContentArray)
+                                                            {
+                                                                if (TextItem.IsValid() && TextItem->Type == EJson::Object)
+                                                                {
+                                                                    auto TextObj = TextItem->AsObject();
+                                                                    FString TextType = TextObj->GetStringField("type");
+                                                                    
+                                                                    if (TextType == TEXT("text"))
+                                                                    {
+                                                                        ExtractedText += TextObj->GetStringField("text");
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            
+                                            if (!ExtractedText.IsEmpty())
+                                            {
+                                                LatestCommentText = ExtractedText;
+                                                if (LatestCommentText.Len() > 60)
+                                                {
+                                                    LatestCommentText = LatestCommentText.Left(57) + TEXT("...");
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        
+        // For now, we'll get assignment info in a separate call
+        // TODO: Later optimize to use single expanded API call
+        ApiClient->GetTaskDetails(TaskId, FOnTaskDetailsLoaded::CreateLambda([TaskId, ResultCallback, CommentIds, LatestAuthor, LatestCommentText](const FString& TaskKey, const FString& Description)
+        {
+            // For now, we don't have assignment info easily, so pass empty strings
+            // You can add assignment parsing later if needed
+            FString AssigneeEmail = TEXT(""); // TODO: Parse assignee from task details
+            FString TaskSummary = Description.Left(100); // Use description as summary for now
+            
+            ResultCallback(true, AssigneeEmail, TaskSummary, CommentIds, LatestAuthor, LatestCommentText);
+        }));
+    }));
+});
+}
+
+void FTestPluginModule::OnNotificationAction(const FString& TaskId, const FString& ActionName)
+{
+	UE_LOG(LogTemp, Warning, TEXT("Notification action: %s on task %s"), *ActionName, *TaskId);
+    
+	if (ActionName == TEXT("ViewTask"))
+	{
+		// Just open the tab and select the task
+		FGlobalTabmanager::Get()->TryInvokeTab(TestPluginTabName);
+        
+		// Use a longer delay to be safe
+		UWorld* World = nullptr;
+		if (GEngine && GEngine->GetWorldContexts().Num() > 0)
+		{
+			World = GEngine->GetWorldContexts()[0].World();
+		}
+        
+		if (World)
+		{
+			FTimerHandle DelayTimer;
+			World->GetTimerManager().SetTimer(DelayTimer, FTimerDelegate::CreateLambda([this, TaskId]()
+			{
+				OnTaskSelected(TaskId);
+				UE_LOG(LogTemp, Warning, TEXT("Selected task %s from notification"), *TaskId);
+			}), 0.5f, false); // Longer delay
+		}
+		else
+		{
+			OnTaskSelected(TaskId);
+		}
+	}
+}
 #undef LOCTEXT_NAMESPACE
 
 IMPLEMENT_MODULE(FTestPluginModule, TestPlugin)

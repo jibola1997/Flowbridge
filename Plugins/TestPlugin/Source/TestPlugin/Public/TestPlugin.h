@@ -8,6 +8,7 @@
 #include "Framework/Commands/UICommandList.h"
 #include "SWebBrowser.h"
 
+class FPMNotificationManager;
 // Forward declarations
 class FJiraApiClient;
 class FTimeTrackingManager;
@@ -15,7 +16,7 @@ class FJiraTaskManager;
 class SVerticalBox;
 class SEditableTextBox;
 class STextBlock;
-
+struct FJiraTask; 
 /**
  * Main plugin module - handles UI coordination and high-level flow
  * Delegates specific functionality to specialized managers
@@ -49,6 +50,7 @@ private:
     EPluginState CurrentState;
     EActiveTab CurrentActiveTab;
     
+    
     // Core managers
     TSharedPtr<FJiraApiClient> ApiClient;
     TSharedPtr<FTimeTrackingManager> TimeManager;
@@ -75,6 +77,16 @@ private:
     TSharedRef<SWidget> CreateTabButtons();
     TSharedRef<SWidget> CreateTaskDisplayArea();
     TSharedRef<SWidget> CreateHeaderWithProgressBar();
+    TSharedRef<SWidget> CreateClickableTaskWidget(const FJiraTask& Task);
+    // UI elements
+    TSharedPtr<SComboBox<TSharedPtr<FString>>> ProjectComboBox;
+    // Data
+    TArray<TSharedPtr<FString>> ProjectOptions;
+    TArray<TSharedPtr<FString>> ProjectKeys;
+    FString SelectedProjectKey;
+
+    // Methods
+    FReply OnLoadProjectsClicked();
     
     // State transitions
     void TransitionToConnected();
@@ -120,7 +132,6 @@ private:
     
     // Method declarations
     TSharedRef<SWidget> CreateTaskDetailPanel();
-    TSharedRef<SWidget> CreateClickableTaskWidget(const FJiraTask& Task);
     void OnTaskSelected(const FString& TaskKey);
     void LoadTaskDescription(const FString& TaskKey);
     void OnTaskDescriptionLoaded(const FString& TaskKey, const FString& Description);
@@ -131,9 +142,26 @@ private:
     FString CurrentTaskDescription;
     TArray<TSharedPtr<FJsonObject>> CurrentTaskComments;
 
+    // Add these to your private section in TestPlugin.h
+    void ShowAddCommentDialog(const FString& TaskKey);
+    void PostCommentToTask(const FString& TaskKey, const FString& CommentText);
+
+    // Add to private section
+    void ShowCreateTaskDialog();
+    void CreateNewTask(const FString& Summary, const FString& Description, const FString& IssueType, const FString& Priority, bool bAssignToMe, bool bAddToSprint);
+
     void OnTaskCommentsLoaded(const FString& TaskKey, bool bSuccess, const FString& Response);
     void DisplayTaskContent(const FString& TaskKey, const FString& Description, const TArray<TSharedPtr<FJsonObject>>& Comments);
     FString FormatCommentsAsHTML(const TArray<TSharedPtr<FJsonObject>>& Comments);
     FString FormatSingleComment(const TSharedPtr<FJsonObject>& Comment);
     FString GetTaskDescriptionWithCommentsHTML(const FString& Description, const TArray<TSharedPtr<FJsonObject>>& Comments, const FString& TaskKey);
+
+    // Notification system
+    TSharedPtr<FPMNotificationManager> NotificationManager;
+    
+    // Notification callbacks for Jira integration
+    void SetupNotificationCallbacks();
+    void OnNotificationAction(const FString& TaskId, const FString& ActionName);
+
+    
 };
